@@ -12,6 +12,7 @@ from .field_src.field_loaders import (load_aima_agora, load_comsol, load_h5part,
                                       load_opal_midplane, load_opera_table, load_vtu)
 from .field_src.field_writers import write_comsol
 import h5py
+import numbers
 import pickle
 import os
 from typing import Optional, Union, Tuple, Dict, List
@@ -67,7 +68,13 @@ UNIT_SCALES = {
 # ============================================================================
 
 class FieldBase(ABC):
-    """Abstract base class for all field types"""
+    """Abstract base class for all field types.
+
+    Subclasses implement ``__call__`` ((M, 3) points -> (M, 3) components). The base class supplies the field
+    algebra (``+``, ``-``, ``*``, unary ``-``, ``sum([...])`` -> CompositeField / ScaledField), sampling onto a
+    regular grid (``to_field``) and two optional queries, ``gradient`` (Jacobian) and ``potential`` (scalar
+    potential), which raise NotImplementedError where a field type has none.
+    """
 
     @abstractmethod
     def __call__(self, pts: np.ndarray) -> np.ndarray:
@@ -96,6 +103,127 @@ class FieldBase(ABC):
             Gradient tensor, shape (N, 3, 3) - grad[i,j,k] = d(F_j)/d(x_k)
         """
         raise NotImplementedError("Gradient not implemented for this field type")
+
+    def potential(self, pts: np.ndarray) -> np.ndarray:
+        """
+        Scalar potential at points (optional, not all fields have one).
+
+        Convention: field = -grad(potential). For an electric field that is the electrostatic potential phi [V];
+        a magnetic field in a current-free region may expose its magnetic scalar potential [T m] the same way.
+
+        Returns
+        -------
+        phi : np.ndarray(M,)
+        """
+        raise NotImplementedError("Potential not implemented for this field type")
+
+    # ========================================================================
+    # Field Algebra
+    # ========================================================================
+    # 2026-10-15: moved up from Field so that every FieldBase composes (analytic fields, CompositeField,
+    # ScaledField), not only gridded maps. Semantics unchanged: a number adds a constant offset to every component.
+
+    def __add__(self, other):
+        """Add two fields"""
+        if isinstance(other, numbers.Real):
+            return ScaledField(self, offset=other)
+        return CompositeField([self, other], [1.0, 1.0])
+
+    def __radd__(self, other):
+        """number + field, and sum([f1, f2, ...]), which starts from 0"""
+        if isinstance(other, numbers.Real):
+            return self if other == 0 else ScaledField(self, offset=other)
+        return CompositeField([other, self], [1.0, 1.0])
+
+    def __mul__(self, scalar: float):
+        """Scale field by constant"""
+        return ScaledField(self, scale=scalar)
+
+    def __rmul__(self, scalar: float):
+        """Scale field by constant (reverse)"""
+        return self.__mul__(scalar)
+
+    def __neg__(self):
+        return ScaledField(self, scale=-1.0)
+
+    def __sub__(self, other):
+        """Subtract fields"""
+        if isinstance(other, numbers.Real):
+            return ScaledField(self, offset=-other)
+        return CompositeField([self, other], [1.0, -1.0])
+
+    def __rsub__(self, other):
+        """number - field"""
+        if isinstance(other, numbers.Real):
+            return ScaledField(self, scale=-1.0, offset=other)
+        return CompositeField([other, self], [1.0, -1.0])
+
+    # ========================================================================
+    # Sampling onto a regular grid
+    # ========================================================================
+
+    def to_field(self, like=None, *, x=None, y=None, z=None, bounds=None, spacing=None,
+                 include_potential: Optional[bool] = None, label: Optional[str] = None,
+                 chunk: int = 262144, **field_kwargs) -> 'Field':
+        """
+        Sample this field onto a regular grid and return it as a gridded ``Field``.
+
+        The grid is, in order of precedence:
+
+        * ``x``, ``y``, ``z``: explicit, increasing 1D axes [m] (all three);
+        * ``like``: the axes of another gridded Field (``like.grid``), cut down to the nodes inside ``bounds`` if
+          given -- a node-aligned sub-grid, so the result adds to ``like`` node by node through ``grid_values``;
+        * ``bounds`` = ((xmin, xmax), (ymin, ymax), (zmin, zmax)) [m] with ``spacing`` [m] (scalar or (dx, dy, dz)):
+          each axis is linspace(min, max, round((max - min) / d) + 1).
+
+        Axes of length 1 are allowed in the patterns Field itself supports: z alone (a 2D (x, y) map) or x and y
+        (a 1D map along z).
+
+        The result is a plain ``Field`` built by ``Field.from_arrays``: it interpolates with the usual backends,
+        saves and loads with ``save`` / ``from_file`` like any map, and its ``metadata`` records the field type and
+        the source. ``include_potential`` also samples ``self.potential`` onto the same nodes (kept with the Field,
+        see ``Field.potential``); None = whenever this field has a potential. ``field_kwargs`` go to the Field
+        constructor (method, interpolator_backend, ...).
+        """
+        axes = _sampling_axes(like, x, y, z, bounds, spacing)
+        shape = tuple(len(a) for a in axes)
+        n_nodes = int(np.prod(shape))
+        spatial = [i for i, n in enumerate(shape) if n > 1]
+        if spatial not in ([0, 1, 2], [0, 1], [2]):
+            raise ValueError(f"Grid shape {shape}: Field supports 3D (x, y, z), 2D (x, y; one z node) or "
+                             f"1D (z; one x and one y node) maps only")
+        values = np.empty((n_nodes, 3))
+        pot = np.empty(n_nodes) if include_potential is not False else None
+        for i0 in range(0, n_nodes, int(chunk)):
+            idx = np.unravel_index(np.arange(i0, min(i0 + int(chunk), n_nodes)), shape)
+            pts = np.column_stack([axes[d][idx[d]] for d in range(3)])
+            values[i0:i0 + len(pts)] = np.asarray(self(pts), dtype=float).reshape(len(pts), 3)
+            if pot is not None:
+                try:
+                    pot[i0:i0 + len(pts)] = np.asarray(self.potential(pts), dtype=float).reshape(len(pts))
+                except NotImplementedError:
+                    if include_potential:
+                        raise
+                    pot = None
+        out_shape = tuple(shape[i] for i in spatial)
+        vals = {c: values[:, i].reshape(out_shape) for i, c in enumerate("xyz")}
+        grid = {c: np.asarray(a, dtype=float) for c, a in zip("xyz", axes)}
+        field = Field.from_arrays(grid=grid, values=vals,
+                                  potential=None if pot is None else pot.reshape(out_shape),
+                                  label=label or "{} (sampled)".format(getattr(self, "label", type(self).__name__)),
+                                  **field_kwargs)
+        metadata = {"source": type(self).__name__, "sampled_from": str(self)}
+        ftype = getattr(self, "field_type", None)
+        if ftype is not None:
+            metadata["field_type"] = ftype
+        describe = getattr(self, "to_dict", None)
+        if callable(describe):
+            try:
+                metadata["description"] = describe()
+            except Exception:  # a description is a convenience; never fail the sampling over it
+                pass
+        field._metadata.update(metadata)
+        return field
 
 
 class Field(FieldBase):
@@ -186,6 +314,12 @@ class Field(FieldBase):
         # instead of an interpolator round-trip.
         self._grid = None
         self._values = None
+
+        # Optional nodal scalar potential on the same grid (2026-10-15; from_arrays(potential=...), e.g. a sampled
+        # analytic electrostatic field): V for an E field, field = -grad(potential). Its interpolator is built on
+        # first use. Saved by save_pickle only.
+        self._potential = None
+        self._potential_interp = None
 
         # Dispatch table for different dimensions
         self._call_dispatch = {
@@ -279,29 +413,7 @@ class Field(FieldBase):
     def __repr__(self) -> str:
         return f"Field(label='{self._label}', dim={self._dim}, scaling={self._scaling})"
 
-    # ========================================================================
-    # Field Algebra
-    # ========================================================================
-
-    def __add__(self, other):
-        """Add two fields"""
-        if isinstance(other, (int, float)):
-            return ScaledField(self, offset=other)
-        return CompositeField([self, other], [1.0, 1.0])
-
-    def __mul__(self, scalar: float):
-        """Scale field by constant"""
-        return ScaledField(self, scale=scalar)
-
-    def __rmul__(self, scalar: float):
-        """Scale field by constant (reverse)"""
-        return self.__mul__(scalar)
-
-    def __sub__(self, other):
-        """Subtract fields"""
-        if isinstance(other, (int, float)):
-            return ScaledField(self, offset=-other)
-        return CompositeField([self, other], [1.0, -1.0])
+    # Field algebra (+, -, *, sum) is inherited from FieldBase.
 
     # ========================================================================
     # Class Methods (Loaders)
@@ -368,6 +480,10 @@ class Field(FieldBase):
                            if k in _data['grid'] and len(_data['grid'][k]) > 1]
             field._dim = _data['dim']
             field._metadata = _data['metadata']
+            # 2026-10-15: keep the loader's field type ('magnetic' / 'electric'), which used to be dropped here;
+            # Field.field_type reports it and save('.comsol') labels the columns with it
+            if _data.get('field_type') and isinstance(field._metadata, dict):
+                field._metadata.setdefault('field_type', _data['field_type'])
 
             # Keep the raw arrays (direct saving, no interpolator round-trip)
             field._grid = {k: np.asarray(v) for k, v in _data['grid'].items()}
@@ -391,6 +507,7 @@ class Field(FieldBase):
     def from_arrays(cls,
                     grid: Dict[str, np.ndarray],
                     values: Dict[str, np.ndarray],
+                    potential: Optional[np.ndarray] = None,
                     **kwargs) -> 'Field':
         """
         Create field from numpy arrays.
@@ -403,6 +520,9 @@ class Field(FieldBase):
         values : dict
             Field values: {'x': fx_array, 'y': fy_array, 'z': fz_array}
             ND arrays with field components
+        potential : np.ndarray, optional
+            Scalar potential on the same nodes, shaped like the value arrays (field = -grad(potential); V for an
+            electric field). Evaluated by ``Field.potential``; saved by ``save_pickle`` only.
         **kwargs
             Additional Field constructor arguments
 
@@ -420,6 +540,12 @@ class Field(FieldBase):
         # Keep the raw arrays (direct saving, no interpolator round-trip)
         field._grid = {k: np.asarray(v) for k, v in grid.items()}
         field._values = {k: np.asarray(v) for k, v in values.items()}
+        if potential is not None:
+            potential = np.asarray(potential, dtype=np.float64)
+            ref = next(iter(field._values.values()))
+            if potential.shape != ref.shape:
+                raise ValueError(f"potential shape {potential.shape} does not match the value arrays {ref.shape}")
+            field._potential = potential
 
         # Create interpolators
         for component in ['x', 'y', 'z']:
@@ -497,6 +623,39 @@ class Field(FieldBase):
         """
         return self._values
 
+    @property
+    def grid_potential(self) -> Optional[np.ndarray]:
+        """Raw UNSCALED nodal scalar potential on the grid (shaped like the value arrays), or None."""
+        return getattr(self, "_potential", None)
+
+    @property
+    def field_type(self) -> Optional[str]:
+        """'magnetic' or 'electric' when known (recorded by the loaders and by FieldBase.to_field), else None."""
+        md = self._metadata if isinstance(self._metadata, dict) else {}
+        ftype = md.get('field_type')
+        return ftype if ftype in ('magnetic', 'electric') else None
+
+    def potential(self, pts: np.ndarray) -> np.ndarray:
+        """
+        Interpolated scalar potential at points (M, 3) -> (M,), with ``scaling`` applied like the field.
+
+        Available when the Field was built with a nodal potential (``from_arrays(potential=...)``, e.g. a sampled
+        analytic electrostatic field); otherwise raises NotImplementedError like FieldBase.potential.
+        """
+        if getattr(self, "_potential", None) is None:  # getattr: Field objects pickled whole by older versions
+            raise NotImplementedError(f"Field '{self._label}' carries no scalar potential")
+        if getattr(self, "_potential_interp", None) is None:
+            axes = tuple(np.asarray(self._grid[k]) for k in ('x', 'y', 'z')
+                         if k in self._grid and len(self._grid[k]) > 1)
+            self._potential_interp = get_interpolator(points=axes, values=self._potential, bounds_error=False,
+                                                      fill_value=0.0, method=self._method,
+                                                      backend=self._interpolator_backend)
+        pts = np.atleast_2d(np.asarray(pts, dtype=np.float64))
+        if pts.shape[1] != 3:
+            raise ValueError(f"Points must have shape (M, 3), got {pts.shape}")
+        q = {3: pts, 2: pts[:, :2], 1: pts[:, 2:3]}[self._dim]
+        return self._scaling * np.asarray(self._potential_interp(q), dtype=np.float64).reshape(len(pts))
+
     def _grid_and_values(self) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
         """Return (grid, scaled values), reconstructing from the interpolators
         if the raw arrays are unavailable (e.g. fields from old pickles)."""
@@ -542,6 +701,9 @@ class Field(FieldBase):
             return self.save_to_h5part(filename, **kwargs)
         if ext == ".comsol":
             grid, values = self._grid_and_values()
+            # column labels / unit string follow the field type when it is known (write_comsol's default otherwise)
+            if self.field_type is not None:
+                kwargs.setdefault("field_type", self.field_type)
             return write_comsol(filename, grid, values, **kwargs)
 
         raise ValueError(
@@ -631,11 +793,12 @@ class Field(FieldBase):
         with open(filename, "rb") as f:
             data = pickle.load(f)
 
-        # Restore attributes
+        # Restore attributes ('_potential' only in pickles written since 2026-10-15)
         for key in ['_label', '_dim', '_scaling', '_field', '_unit_scale', '_metadata',
-                    '_grid', '_values']:
+                    '_grid', '_values', '_potential']:
             if key in data:
                 setattr(self, key, data[key])
+        self._potential_interp = None
 
     def save_pickle(self, filename: str):
         """Save field to pickle file"""
@@ -647,7 +810,8 @@ class Field(FieldBase):
             '_unit_scale': self._unit_scale,
             '_metadata': self._metadata,
             '_grid': self._grid,
-            '_values': self._values
+            '_values': self._values,
+            '_potential': getattr(self, '_potential', None)
         }
 
         with open(filename, "wb") as f:
@@ -948,6 +1112,36 @@ class CompositeField(FieldBase):
 
         return field_total
 
+    def potential(self, pts: np.ndarray) -> np.ndarray:
+        """Weighted sum of the member potentials (every member must have one)."""
+        pts = np.atleast_2d(pts)
+        total = np.zeros(len(pts), dtype=np.float64)
+        for field, weight in zip(self.fields, self.weights):
+            if not isinstance(field, FieldBase):
+                raise NotImplementedError(f"member {field!r} of the CompositeField has no potential")
+            total += weight * np.asarray(field.potential(pts), dtype=np.float64).reshape(len(pts))
+        return total
+
+    @property
+    def field_type(self) -> Optional[str]:
+        """The members' common field type ('magnetic' / 'electric'), None when unknown or mixed."""
+        types = {getattr(f, "field_type", None) for f in self.fields}
+        return types.pop() if len(types) == 1 else None
+
+    # Flat sums: (a + b) + c is one CompositeField of three members, not a nest of two-member ones.
+    def __add__(self, other):
+        if isinstance(other, numbers.Real):
+            return super().__add__(other)
+        return CompositeField(list(self.fields) + [other], list(self.weights) + [1.0])
+
+    def __sub__(self, other):
+        if isinstance(other, numbers.Real):
+            return super().__sub__(other)
+        return CompositeField(list(self.fields) + [other], list(self.weights) + [-1.0])
+
+    def __mul__(self, scalar: float):
+        return CompositeField(list(self.fields), [scalar * w for w in self.weights])
+
     def __str__(self):
         return f"CompositeField with {len(self.fields)} components"
 
@@ -982,6 +1176,16 @@ class ScaledField(FieldBase):
         """
         field_values = self.field(pts)  # always returns (M, 3)
         return self.scale * field_values + self.offset
+
+    def potential(self, pts: np.ndarray) -> np.ndarray:
+        """scale * potential of the wrapped field (a constant component offset has no potential)."""
+        if self.offset != 0.0 or not isinstance(self.field, FieldBase):
+            raise NotImplementedError("ScaledField with an offset, or wrapping a plain callable, has no potential")
+        return self.scale * self.field.potential(pts)
+
+    @property
+    def field_type(self) -> Optional[str]:
+        return getattr(self.field, "field_type", None)
 
 
 class TimedField(FieldBase):
@@ -1023,6 +1227,11 @@ class TimedField(FieldBase):
 
     def __call__(self, pts: np.ndarray) -> np.ndarray:
         return self.static(pts) * np.cos(self.omega * self.t + self.phase)
+
+    def potential(self, pts: np.ndarray) -> np.ndarray:
+        if not isinstance(self.static, FieldBase):
+            raise NotImplementedError("TimedField wrapping a plain callable has no potential")
+        return self.static.potential(pts) * np.cos(self.omega * self.t + self.phase)
 
     def __str__(self):
         return (f"TimedField(omega={self.omega:.6e} rad/s, phase={self.phase:.4f} rad, "
@@ -1098,6 +1307,39 @@ class FieldMap:
 # Utility Functions
 # ============================================================================
 
+def _sampling_axes(like=None, x=None, y=None, z=None, bounds=None, spacing=None) -> List[np.ndarray]:
+    """The three 1D axes [m] of a sampling grid for FieldBase.to_field (see there for the precedence)."""
+    if x is not None or y is not None or z is not None:
+        if x is None or y is None or z is None:
+            raise ValueError("explicit axes need all three of x, y and z")
+        axes = [np.atleast_1d(np.asarray(a, dtype=np.float64)) for a in (x, y, z)]
+    elif like is not None:
+        grid = getattr(like, "grid", None)
+        if grid is None and isinstance(like, dict):
+            grid = like
+        if grid is None or not all(k in grid for k in ("x", "y", "z")):
+            raise ValueError("like= needs a gridded Field (or a grid dict) with 'x', 'y' and 'z' axes")
+        axes = [np.atleast_1d(np.asarray(grid[k], dtype=np.float64)) for k in ("x", "y", "z")]
+        if bounds is not None:
+            cut = []
+            for a, (lo, hi) in zip(axes, bounds):
+                tol = 1e-9 * max(1.0, float(np.max(np.abs(a))))
+                cut.append(a[(a >= lo - tol) & (a <= hi + tol)])
+            axes = cut
+    elif bounds is not None and spacing is not None:
+        steps = np.broadcast_to(np.asarray(spacing, dtype=np.float64), (3,))
+        axes = []
+        for (lo, hi), d in zip(bounds, steps):
+            n = int(np.rint((hi - lo) / d)) + 1 if hi > lo else 1
+            axes.append(np.linspace(lo, hi, max(n, 1)))
+    else:
+        raise ValueError("give the sampling grid as like=<Field>, as x=, y=, z= axes, or as bounds= and spacing=")
+    for a in axes:
+        if a.ndim != 1 or len(a) == 0 or (len(a) > 1 and np.any(np.diff(a) <= 0.0)):
+            raise ValueError("sampling axes must be non-empty, 1D and strictly increasing")
+    return axes
+
+
 def cartesian_to_cylindrical(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Convert Cartesian to cylindrical coordinates.
@@ -1161,6 +1403,32 @@ def transform_cylindrical_field_to_cartesian(r: np.ndarray, theta: np.ndarray, z
     fy = fr * np.sin(theta) + ftheta * np.cos(theta)
 
     return x, y, z, fx, fy, fz
+
+
+# ============================================================================
+# Analytic fields (re-exported)
+# ============================================================================
+# The analytic quadrupoles live in field_src/analytic_quadrupole.py. They subclass FieldBase and so import this
+# module, which therefore exports them lazily (PEP 562): `from PyPATools.field import AnalyticQuadrupole` works
+# like the other field classes, whichever of the two modules is imported first.
+
+_ANALYTIC_EXPORTS = (
+    "AnalyticQuadrupole", "ElectrostaticQuadrupole", "MagneticQuadrupole",
+    "FringeProfile", "EngeProfile", "TabulatedProfile", "HardEdgeProfile", "profile_from_dict",
+    "ENGE_PRESETS", "quadrupoles_from_spec", "quadrupole_system", "extract_quadrupole_profile",
+    "maxwell_residuals", "beam_rigidity",
+)
+
+
+def __getattr__(name):
+    if name in _ANALYTIC_EXPORTS:
+        from .field_src import analytic_quadrupole
+        return getattr(analytic_quadrupole, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_ANALYTIC_EXPORTS))
 
 
 if __name__ == "__main__":
