@@ -83,6 +83,7 @@ import time
 import warnings
 from typing import Optional, Sequence, Tuple, Union
 
+import os
 import numpy as np
 import numba as nb
 from scipy import fft as sp_fft
@@ -340,6 +341,28 @@ class FFTPoissonSolver:
         a handful of far-away particles must not blow the window (and the
         cell size, via ``max_cells``) up for the whole bunch. 1e-3 excludes
         at most ~0.6 % of the particles.
+    n_cells : int or (nx, ny, nz), optional
+        OPAL-style FIXED mesh (2026-10-20, Daniel: "a 64^3 or even 128^3 grid is needed to
+        properly resolve vortex motion"): the window always has exactly this many nodes per
+        axis and the cell size follows the bunch extent, h = extent / (n - 1 - 2 pad_cells),
+        instead of a fixed ``h`` with a varying node count. ``h`` and ``max_cells`` are then
+        unused. To keep the Green's-function cache useful the cell size is QUANTISED onto a
+        geometric ladder (``h_ladder`` steps, default 2^(1/8) ~ 9 %) and kept while the bunch
+        still fits and is not more than two ladder steps smaller, so it changes every few
+        tens of solves, not every solve. ``h_min`` floors it (a degenerate extent, e.g. one
+        particle). Use FFT-friendly counts (32, 64, 128, ...).
+    frame : 'lab' or 'bunch'
+        'lab' (default): the window axes are the lab x, y, z. 'bunch': before the solve the
+        particles are rotated about z (around their centroid) so the window's first axis
+        lies along the bunch's mean horizontal velocity - the mean of the ``velocities``
+        given to ``solve`` / ``solve_eb``, or the long principal axis of the horizontal
+        positions when none are given. A long bunch on a diagonal of the lab frame (a
+        cyclotron bunch at any azimuth but 0 / 90 deg) otherwise wastes most of an
+        axis-aligned box; free space is rotation invariant, so the field is exact either
+        way and is rotated back before it is returned. The grid properties (``phi``,
+        ``efield_grid``, ``grid_axes``, ``window``, ``to_field``) are in the ROTATED frame;
+        ``frame_angle`` / ``frame_centre`` give the rotation; ``gather`` takes and returns
+        lab-frame vectors.
     verbose : bool
         Log one line per solve (logging.INFO).
 
@@ -361,11 +384,32 @@ class FFTPoissonSolver:
                  relativistic: bool = False,
                  cache_size: int = 4,
                  window_quantile: float = 0.0,
+                 n_cells: Optional[Union[int, Sequence[int]]] = None,
+                 frame: str = 'lab',
+                 h_min: float = 2e-5,
+                 h_ladder: float = 2.0 ** 0.125,
                  verbose: bool = False):
         h = np.atleast_1d(np.asarray(h, dtype=float))
         if not 0.0 <= window_quantile < 0.5:
             raise ValueError("window_quantile must be in [0, 0.5)")
         self.window_quantile = float(window_quantile)
+        if n_cells is not None:
+            n_cells = np.atleast_1d(np.asarray(n_cells, dtype=int))
+            if n_cells.size == 1:
+                n_cells = np.repeat(n_cells, 3)
+            if n_cells.shape != (3,) or np.any(n_cells < 2 * max(int(pad_cells), 2) + 3):
+                raise ValueError(f"n_cells must be one count or three, each >= 2 * pad_cells + 3, got {n_cells}")
+        self.n_cells = None if n_cells is None else tuple(int(v) for v in n_cells)
+        frame = str(frame).lower()
+        if frame not in ('lab', 'bunch'):
+            raise ValueError(f"frame must be 'lab' or 'bunch', got {frame!r}")
+        self.frame = frame
+        self.frame_angle = 0.0          # [rad] rotation about z of the last solve ('bunch' frame)
+        self.frame_centre = np.zeros(2)  # [m] horizontal rotation centre of the last solve
+        self.h_min = float(h_min)
+        if not h_ladder > 1.0:
+            raise ValueError("h_ladder must be > 1")
+        self.h_ladder = float(h_ladder)
         if h.size == 1:
             h = np.repeat(h, 3)
         if h.shape != (3,) or np.any(h <= 0.0):
@@ -389,6 +433,13 @@ class FFTPoissonSolver:
             warnings.warn("FFTPoissonSolver: GPU requested but CuPy is not available, using the CPU",
                           stacklevel=2)
         self.xp = cp if self.use_gpu else np
+        if self.use_gpu:
+            # 2026-09-15: the bunch-following window allocates arrays of ever-new shapes and CuPy's pool keeps every
+            # freed block: two solver processes had grown to 7 GB each and stalled the 16 GB card. A pool limit makes
+            # CuPy release cached blocks instead of growing (PYPATOOLS_CUPY_POOL_GB, default 2 GB; 0 = no limit).
+            pool_gb = float(os.environ.get("PYPATOOLS_CUPY_POOL_GB", "2"))
+            if pool_gb > 0:
+                cp.get_default_memory_pool().set_limit(size=int(pool_gb * 2 ** 30))
 
         self.growth = 1.2               # headroom when an axis of the window has to grow
         self.shrink_factor = 0.5        # shrink an axis only below this fraction of the window
@@ -421,6 +472,8 @@ class FFTPoissonSolver:
         expanding bunch changes the window shape in ~20 % steps, not by a
         cell or two every solve (each shape change costs a Green's recompute).
         """
+        if self.n_cells is not None:
+            return self._fit_window_fixed(lo, hi)
         h = self.h0.copy()
         extent = np.maximum(hi - lo, 0.0)
         prev_h, prev_shape = self._last_fit
@@ -459,6 +512,69 @@ class FFTPoissonSolver:
         centre = 0.5 * (lo + hi)
         origin = centre - 0.5 * (np.asarray(shape) - 1) * h
         return h, shape, origin
+
+    def _fit_window_fixed(self, lo: np.ndarray, hi: np.ndarray):
+        """OPAL-style window: ``n_cells`` nodes per axis, the cell size from the bunch extent.
+
+        The required spacing h_req = extent / (n - 1 - 2 pad) is rounded UP onto the ladder
+        h_min * h_ladder^k (so the bunch always fits with >= pad_cells to spare) and the
+        previous spacing is kept while it still fits and is at most two ladder steps coarser
+        than needed - each new spacing costs a Green's-function recompute.
+        """
+        shape = tuple(self.n_cells)
+        n = np.asarray(shape, dtype=float)
+        extent = np.maximum(hi - lo, 0.0)
+        h_req = np.maximum(extent / (n - 1.0 - 2.0 * self.pad_cells), self.h_min)
+        k = np.ceil(np.log(h_req / self.h_min) / np.log(self.h_ladder) - 1e-9)
+        h_new = self.h_min * self.h_ladder ** np.maximum(k, 0.0)
+        prev_h, prev_shape = self._last_fit
+        if prev_h is not None and prev_shape == shape:
+            keep = (prev_h >= h_req) & (prev_h <= h_req * self.h_ladder ** 2)
+            h = np.where(keep, prev_h, h_new)
+        else:
+            h = h_new
+        self._last_fit = (h.copy(), shape)
+        centre = 0.5 * (lo + hi)
+        origin = centre - 0.5 * (n - 1.0) * h
+        return h, shape, origin
+
+    # ------------------------------------------------------------------ frame
+    def _frame_rotation(self, pos: np.ndarray, vel: Optional[np.ndarray]):
+        """(angle, centre) of the 'bunch' frame: the window's first axis along the mean
+        horizontal velocity (or the long principal axis of the positions)."""
+        centre = pos[:, :2].mean(axis=0)
+        ang = None
+        if vel is not None and len(vel) == len(pos):
+            vm = np.asarray(vel, dtype=float)[:, :2].mean(axis=0)
+            if np.hypot(*vm) > 0.0:
+                ang = float(np.arctan2(vm[1], vm[0]))
+        if ang is None:
+            d = pos[:, :2] - centre
+            if len(d) >= 2:
+                w, v = np.linalg.eigh(d.T @ d)
+                ax = v[:, int(np.argmax(w))]
+                ang = float(np.arctan2(ax[1], ax[0]))
+            else:
+                ang = 0.0
+        return ang, centre
+
+    @staticmethod
+    def _rotate_xy(a: np.ndarray, ang: float) -> np.ndarray:
+        """Rotate the x-y components of (N, 3) vectors by +ang about z (copy)."""
+        c, s = np.cos(ang), np.sin(ang)
+        out = np.array(a, dtype=np.float64, copy=True)
+        x, y = a[:, 0], a[:, 1]
+        out[:, 0] = c * x - s * y
+        out[:, 1] = s * x + c * y
+        return out
+
+    def _to_frame(self, pos: np.ndarray) -> np.ndarray:
+        """Lab positions -> the rotated solve frame of the last solve."""
+        if self.frame != 'bunch':
+            return pos
+        p = np.array(pos, dtype=np.float64, copy=True)
+        p[:, :2] -= self.frame_centre
+        return self._rotate_xy(p, -self.frame_angle)
 
     def _green_spectrum(self, shape, h):
         """rfftn of the doubled-grid Green's function, cached by (shape, h).
@@ -568,7 +684,8 @@ class FFTPoissonSolver:
         return out
 
     # -------------------------------------------------------------------- API
-    def solve(self, positions: np.ndarray, charges: np.ndarray) -> np.ndarray:
+    def solve(self, positions: np.ndarray, charges: np.ndarray,
+              velocities: Optional[np.ndarray] = None) -> np.ndarray:
         """Space-charge field E [V/m] at the particles (N, 3), free space,
         non-relativistic. Also leaves phi / efield_grid / grid_axes on the
         solver for inspection and ``gather`` for other points.
@@ -577,6 +694,8 @@ class FFTPoissonSolver:
         ----------
         positions : (N, 3) [m]
         charges : (N,) [C]  charge per macro-particle (sign included)
+        velocities : (N, 3) [m/s], optional - only used by ``frame='bunch'`` (the window's
+            first axis along their mean horizontal direction)
         """
         t_start = time.perf_counter()
         pos = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
@@ -587,6 +706,10 @@ class FFTPoissonSolver:
             return np.zeros((0, 3), dtype=np.float64)
         if not np.all(np.isfinite(pos)):
             raise ValueError("non-finite particle positions")
+        if self.frame == 'bunch':
+            vel = None if velocities is None else np.asarray(velocities, dtype=np.float64).reshape(-1, 3)
+            self.frame_angle, self.frame_centre = self._frame_rotation(pos, vel)
+            pos = self._to_frame(pos)
 
         # window from the bunch extent; with window_quantile > 0 the extent is
         # the [q, 1-q] quantile range per axis and the stragglers outside it
@@ -621,6 +744,8 @@ class FFTPoissonSolver:
         else:
             E = np.zeros((len(pos), 3), dtype=np.float64)
             E[inside] = self._gather(pos_in)
+        if self.frame == 'bunch':
+            E = self._rotate_xy(E, self.frame_angle)       # back to the lab frame
         t_end = time.perf_counter()
 
         self.n_solves += 1
@@ -630,6 +755,7 @@ class FFTPoissonSolver:
             'gradient_s': t_grad - t_phi, 'gather_s': t_end - t_grad, 'total_s': t_end - t_start,
             'shape': tuple(int(v) for v in shape), 'h_m': tuple(float(v) for v in h), 'n_particles': int(len(pos)),
             'n_excluded': 0 if inside is None else int((~inside).sum()),
+            'frame_angle_deg': float(np.degrees(self.frame_angle)) if self.frame == 'bunch' else 0.0,
         })
         if self.verbose:
             logging.info(
@@ -646,10 +772,10 @@ class FFTPoissonSolver:
         apply q (E + v x B) whatever the solver's frame treatment.
 
         Non-relativistic version: E from ``solve``, B identically zero;
-        ``velocities`` is accepted (the relativistic boost will need the mean
-        velocity) and ignored.
+        ``velocities`` orients the 'bunch' frame (and the relativistic boost
+        will need the mean velocity).
         """
-        E = self.solve(positions, charges)
+        E = self.solve(positions, charges, velocities=velocities)
         return E, np.zeros_like(E)
 
     def gather(self, positions: np.ndarray) -> np.ndarray:
@@ -661,11 +787,14 @@ class FFTPoissonSolver:
         pos = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
         if len(pos) == 0:
             return np.zeros((0, 3), dtype=np.float64)
+        pos = self._to_frame(pos)                      # no-op in the lab frame
         out = self._gather(pos)
         hi = self.origin + (np.asarray(self.shape) - 1) * self.h
         outside = np.any((pos < self.origin) | (pos > hi), axis=1)
         if np.any(outside):
             out[outside] = 0.0
+        if self.frame == 'bunch':
+            out = self._rotate_xy(out, self.frame_angle)
         return out
 
     # -------------------------------------------------------------- accessors
