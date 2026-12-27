@@ -76,6 +76,11 @@ class PyAMGSolverConfig:
 
     # Boundary handling
     distance_threshold: float = 1e-4  # m, for conductor detection
+    # Which cells count as metal (PyAMGPoissonSolver._metal_cells). PYAMG_METAL_TEST overrides the default.
+    #   'winding'  the cell centre lies inside a closed electrode body (winding number of the body's triangles)
+    #   'any_ray'  the rule before 2026-12-27: any of the six ray counts is odd. One missed crossing marks a whole
+    #              line of free cells as metal, so this is only for reproducing older runs.
+    metal_test: str = os.environ.get("PYAMG_METAL_TEST", "winding")
 
     # GPU options
     use_gpu: bool = True
@@ -131,6 +136,71 @@ def compute_field_from_potential_numba(phi_3d, hx, hy, hz):
     return Ex, Ey, Ez
 
 
+@nb.jit(nopython=True, parallel=True, cache=True)
+def winding_numbers(points, a, b, c):
+    """
+    Winding number of a triangulated surface around each point: the solid angle of all triangles / 4 pi
+    (Van Oosterom and Strackee, IEEE Trans. Biomed. Eng. 30, 125 (1983)).
+
+    For a closed, consistently oriented surface this is an integer off the surface, 0 outside and +-1 inside. It is a
+    smooth sum over all triangles: there is no ray that can miss a facet, graze an edge or merge two crossings.
+
+    Parameters
+    ----------
+    points : np.ndarray (N, 3)
+    a, b, c : np.ndarray (M, 3)
+        First, second and third corner of each triangle
+
+    Returns
+    -------
+    np.ndarray (N,)
+    """
+
+    result = np.empty(len(points), dtype=np.float64)
+
+    for i in nb.prange(len(points)):
+        px, py, pz = points[i, 0], points[i, 1], points[i, 2]
+        half_angle = 0.0
+
+        for k in range(len(a)):
+            ax, ay, az = a[k, 0] - px, a[k, 1] - py, a[k, 2] - pz
+            bx, by, bz = b[k, 0] - px, b[k, 1] - py, b[k, 2] - pz
+            cx, cy, cz = c[k, 0] - px, c[k, 1] - py, c[k, 2] - pz
+
+            la = np.sqrt(ax * ax + ay * ay + az * az)
+            lb = np.sqrt(bx * bx + by * by + bz * bz)
+            lc = np.sqrt(cx * cx + cy * cy + cz * cz)
+
+            det = (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx))
+            den = (la * lb * lc
+                   + (ax * bx + ay * by + az * bz) * lc
+                   + (ax * cx + ay * cy + az * cz) * lb
+                   + (bx * cx + by * cy + bz * cz) * la)
+
+            half_angle += np.arctan2(det, den)
+
+        result[i] = half_angle / (2.0 * np.pi)
+
+    return result
+
+
+def count_open_edges(vertices, faces):
+    """
+    Number of triangle edges without a partner of opposite direction. 0 means closed and consistently oriented,
+    which is exactly the condition for winding_numbers() to be an integer everywhere off the surface.
+    Vertices with equal coordinates are taken as one.
+    """
+
+    unique_vertices, index = np.unique(np.asarray(vertices, dtype=np.float64), axis=0, return_inverse=True)
+    f = index.reshape(-1)[np.asarray(faces)].astype(np.int64)
+    start, end = f.ravel(), np.roll(f, -1, axis=1).ravel()
+    n = len(unique_vertices)
+    _, edge = np.unique(np.minimum(start, end) * n + np.maximum(start, end), return_inverse=True)
+    net = np.bincount(edge.reshape(-1), weights=np.sign(end - start))
+
+    return int(np.abs(net).sum())
+
+
 class PyAMGPoissonSolver:
     """
     3D Poisson solver for cyclotron space-charge using PyAMG.
@@ -158,6 +228,8 @@ class PyAMGPoissonSolver:
         Cell center positions (N_dofs, 3)
     cell_type : np.ndarray
         Classification of each cell (N_dofs,)
+    metal_report : dict
+        How the metal cells were found (see _metal_cells)
     turn_count : int
         Number of solves performed
     """
@@ -279,9 +351,7 @@ class PyAMGPoissonSolver:
         self.boundary_distances = min_distances.astype(np.float64)
 
         # 1. CONDUCTOR CLASSIFICATION
-        # Jordan Curve Theorem: Odd number of hits in any direction means inside.
-        # We check across axis=1 (all 6 directions)
-        is_conductor = (hit_counts % 2 != 0).any(axis=1)
+        is_conductor = self._metal_cells(hit_counts)
 
         # 2. BOUNDARY CLASSIFICATION
         # If the minimum distance is less than the grid step in that direction
@@ -305,6 +375,71 @@ class PyAMGPoissonSolver:
         print(f"  Conductor cells: {n_conductor:,d} ({100 * n_conductor / self.n_dofs:.1f}%)")
         print(f"  Boundary cells:  {n_boundary:,d} ({100 * n_boundary / self.n_dofs:.1f}%)")
         print(f"  Interior cells:  {n_interior:,d} ({100 * n_interior / self.n_dofs:.1f}%)")
+
+    def _metal_cells(self, hit_counts):
+        """
+        Mask of the cells whose centre lies inside a conductor, by the rule config.metal_test.
+
+        'winding' decides every cell from the winding number of each electrode's own closed surface, on the same
+        triangles the rays are cast on. The ray counts are not used for it: a count is wrong whenever a ray misses a
+        crossing (the GPU ray steps 0.1 mm past every hit, so two crossings closer than that count as one), and with
+        'any_ray' a single wrong count turns all free cells in front of it into a grounded wire. The counts also add up
+        over the electrodes, so a cell inside two overlapping bodies has even counts and was taken as free.
+
+        An assembly without electrode triangles (no .electrodes, e.g. an analytic stand-in that returns exact counts)
+        can only be judged by its counts; metal_report['test'] says so. A cell centre exactly on a surface may fall on
+        either side, as before.
+        """
+
+        test = self.config.metal_test
+        if test not in ('winding', 'any_ray'):
+            raise ValueError(f"metal_test must be 'winding' or 'any_ray', not {test!r}")
+
+        any_ray = (np.asarray(hit_counts) % 2 != 0).any(axis=1)
+        electrodes = getattr(self.electrodes, 'electrodes', None)
+
+        if test == 'any_ray' or electrodes is None:
+            note = '' if test == 'any_ray' else ' (assembly without electrode triangles)'
+            self.metal_report = {'test': 'any_ray' + note, 'n_metal': int(any_ray.sum())}
+            print(f"  Metal cells by ray counts{note}: {self.metal_report['n_metal']:,d}")
+            return any_ray
+
+        n_bodies = np.zeros(self.n_dofs, dtype=np.int32)
+        open_bodies = {}
+
+        for electrode in electrodes.values():
+            mesh = electrode._get_trimesh()  # the mesh the ray counts and wall distances come from
+            vertices, faces = np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.faces)
+
+            n_open = count_open_edges(vertices, faces)
+            if n_open:
+                open_bodies[str(electrode.name)] = n_open
+
+            # Outside the bounding box nothing can be inside
+            near = np.flatnonzero(np.all((self.mesh_nodes > vertices.min(axis=0))
+                                         & (self.mesh_nodes < vertices.max(axis=0)), axis=1))
+            if len(near):
+                w = winding_numbers(self.mesh_nodes[near], *(vertices[faces[:, k]] for k in range(3)))
+                n_bodies[near[np.abs(w) > 0.5]] += 1
+
+        metal = n_bodies > 0
+
+        if open_bodies:
+            logging.warning(f"  Electrode surfaces with open or inconsistently oriented edges: {open_bodies}. "
+                            f"The metal cells of these electrodes are not reliable.")
+
+        self.metal_report = {
+            'test': 'winding',
+            'n_metal': int(metal.sum()),
+            'n_in_several_bodies': int((n_bodies > 1).sum()),
+            'any_ray_false': int((any_ray & ~metal).sum()),
+            'any_ray_missed': int((metal & ~any_ray).sum()),
+            'open_bodies': open_bodies,
+        }
+        print(f"  Metal cells by winding number: {self.metal_report['n_metal']:,d} (the ray counts would add "
+              f"{self.metal_report['any_ray_false']:,d} free cells and miss {self.metal_report['any_ray_missed']:,d})")
+
+        return metal
 
     def _assemble_system_matrix(self):
         """
