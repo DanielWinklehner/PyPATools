@@ -18,6 +18,7 @@ Author: Refactored for cyclotron design suite
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import map_coordinates
+import pickle
 import warnings
 
 # Optional dependencies
@@ -702,6 +703,50 @@ def get_interpolator(points, values, method='linear', bounds_error=False,
 
     else:
         raise ValueError(f"Unknown backend '{backend}'. Use: 'auto', 'numba', 'fast', 'scipy', 'cupy'")
+
+
+# ============================================================================
+# Loading Pickled Interpolators
+# ============================================================================
+
+class _SavedInterpolator:
+    """
+    Takes the place of a RegularGridInterpolator while a pickle is read.
+
+    A pickle holds the attributes the object had in the SciPy version that wrote it. Other versions have other
+    attributes (1.15 needs a new one, _spline; 1.17 renamed grid and values). An interpolator that the installed SciPy
+    can evaluate stays as it was saved. Any other is built again from its grid, values and options; a spline (slinear,
+    cubic, quintic) is then also solved again, with the default tolerance of the installed SciPy.
+    """
+
+    def __setstate__(self, state):
+        self.__class__ = RegularGridInterpolator
+        try:
+            # restore it like pickle.load (only SciPy 2.0 has a __setstate__), and see if it works
+            getattr(self, "__setstate__", self.__dict__.update)(state)
+            self([axis[0] for axis in self.grid])
+        except Exception:  # which one depends on the two versions
+            self.__dict__.clear()
+            points = state["_grid"] if "_grid" in state else state["grid"]
+            values = state["_values"] if "_values" in state else state["values"]
+            self.__init__(points, values, state["method"], state["bounds_error"], state["fill_value"])
+
+
+class InterpolatorUnpickler(pickle.Unpickler):
+    """
+    Reads pickles with RegularGridInterpolator objects, also if another SciPy version wrote them.
+
+    ``InterpolatorUnpickler(file).load()`` replaces ``pickle.load(file)``, for the files of Field.save_pickle and for
+    other pickles with Field objects in them.
+    """
+
+    def find_class(self, module, name):
+        if module.startswith("scipy."):
+            if name == "RegularGridInterpolator":  # in any module: SciPy 1.8 and 1.9 moved the class
+                return _SavedInterpolator
+            if name == "asarray":  # an attribute of the interpolators of 1.17 and 1.18, from a module that 1.18 moved
+                return np.asarray
+        return super().find_class(module, name)
 
 
 # ============================================================================

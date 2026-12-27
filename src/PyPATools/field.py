@@ -17,7 +17,7 @@ import pickle
 import os
 from typing import Optional, Union, Tuple, Dict, List
 from abc import ABC, abstractmethod
-from .field_src.interpolators import get_interpolator, interp3d_components
+from .field_src.interpolators import InterpolatorUnpickler, get_interpolator, interp3d_components
 
 try:
     from numba import njit, prange
@@ -791,7 +791,7 @@ class Field(FieldBase):
     def _load_pickle(self, filename: str):
         """Load field from pickle file"""
         with open(filename, "rb") as f:
-            data = pickle.load(f)
+            data = InterpolatorUnpickler(f).load()
 
         # Restore attributes ('_potential' only in pickles written since 2026-10-15)
         for key in ['_label', '_dim', '_scaling', '_field', '_unit_scale', '_metadata',
